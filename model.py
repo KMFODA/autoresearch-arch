@@ -146,11 +146,6 @@ class GPT(nn.Module):
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))
-        # Smear: mix previous token's embedding into current token
-        self.smear_gate = nn.Linear(24, 1, bias=False)
-        self.smear_lambda = nn.Parameter(torch.zeros(1))
-        # Backout: subtract cached mid-layer residual before final norm
-        self.backout_lambda = nn.Parameter(0.2 * torch.ones(1))
         # Value embeddings (ResFormer-style)
         head_dim = config.n_embd // config.n_head
         kv_dim = config.n_kv_head * head_dim
@@ -229,9 +224,7 @@ class GPT(nn.Module):
         nparams = sum(p.numel() for p in self.parameters())
         value_embeds_numel = sum(ve.weight.numel() for ve in self.value_embeds.values())
         nparams_exclude = (self.transformer.wte.weight.numel() + value_embeds_numel +
-                          self.resid_lambdas.numel() + self.x0_lambdas.numel() +
-                          self.smear_gate.weight.numel() + self.smear_lambda.numel() +
-                          self.backout_lambda.numel())
+                          self.resid_lambdas.numel() + self.x0_lambdas.numel())
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
         t = self.config.sequence_len
@@ -247,9 +240,7 @@ class GPT(nn.Module):
         value_embeds = sum(p.numel() for p in self.value_embeds.parameters())
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
         transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
-        scalars = (self.resid_lambdas.numel() + self.x0_lambdas.numel() +
-                   self.smear_gate.weight.numel() + self.smear_lambda.numel() +
-                   self.backout_lambda.numel())
+        scalars = (self.resid_lambdas.numel() + self.x0_lambdas.numel())
         total = wte + value_embeds + lm_head + transformer_matrices + scalars
         return {
             'wte': wte, 'value_embeds': value_embeds, 'lm_head': lm_head,
@@ -264,24 +255,12 @@ class GPT(nn.Module):
         x = self.transformer.wte(idx)
         x = norm(x)
 
-        # Smear: mix previous token's embedding into current position
-        if T > 1:
-            gate = self.smear_lambda * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
-            x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
-
         x0 = x
-        n_layer = self.config.n_layer
-        backout_layer = n_layer // 2
-        x_backout = None
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             x = block(x, ve, cos_sin, self.window_sizes[i])
-            if i == backout_layer:
-                x_backout = x
 
-        if x_backout is not None:
-            x = x - self.backout_lambda * x_backout
         x = norm(x)
 
         softcap = 15
@@ -438,7 +417,7 @@ def setup_optimizer(model, unembedding_lr=0.004, embedding_lr=0.3, matrix_lr=0.0
     lm_head_params = list(model.lm_head.parameters())
     resid_params = [model.resid_lambdas]
     x0_params = [model.x0_lambdas]
-    smear_params = [model.smear_gate.weight, model.smear_lambda, model.backout_lambda]
+    smear_params = []
 
     assert len(list(model.parameters())) == (len(matrix_params) + len(embedding_params) +
         len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params))
